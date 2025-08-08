@@ -11,30 +11,68 @@ module System.FilePath.Glob.Utils
    , nubOrd
    , partitionDL, tailDL
    , getRecursiveContents
-   , catchIO
+   , getRecursiveContentsWithSymlinks
    ) where
 
 import Control.Monad    (foldM)
-import qualified Control.Exception as E
 import Data.List        ((\\))
 import qualified Data.DList as DL
 import Data.DList       (DList)
 import qualified Data.Set as Set
-import System.Directory (getDirectoryContents)
+import System.Directory (getDirectoryContents, pathIsSymbolicLink)
 import System.FilePath  ((</>), isPathSeparator, dropDrive)
+import System.FilePath.Glob.Internal
+import System.FilePath.Glob.Utils.IO (catchIO)
 import System.IO.Unsafe (unsafeInterleaveIO)
+
+import System.FilePath.Glob.Utils.Directory (isDirectory)
+import System.FilePath.Glob.Types (SymlinkBehavior(..))
 
 #if mingw32_HOST_OS
 import Data.Bits          ((.&.))
 import System.Win32.Types (LPCTSTR, withTString)
 import System.Win32.File  (FileAttributeOrFlag, fILE_ATTRIBUTE_DIRECTORY)
-#else
-import Foreign.C.String      (withCString)
-import Foreign.Marshal.Alloc (allocaBytes)
-import System.FilePath
-   (isDrive, dropTrailingPathSeparator, addTrailingPathSeparator)
-import System.Posix.Internals (sizeof_stat, lstat, s_isdir, st_mode)
 #endif
+
+
+-- | Recursively list all files and directories under the given directory.
+--
+-- The traversal behavior for symlinks to directories is controlled by the
+-- 'SymlinkBehavior' argument:
+--
+--   * 'FollowSymlinks': Symlinks to directories are followed, so the traversal
+--     will recurse into them as if they were normal directories. This may result
+--     in visiting the same file or directory multiple times if there are cycles.
+--
+--   * 'DoNotFollowSymlinks': Symlinks to directories are not followed; the
+--     traversal will include the symlink itself in the result, but will not
+--     recurse into it.
+--
+-- The result is a 'DList' of all files and directories (including the root),
+-- in traversal order. The function is robust to IO errors (e.g., permission
+-- denied), returning the directory itself if it cannot be read.
+--
+-- When there are no symlinks in the directory tree, both behaviors are
+-- equivalent and produce the same result.
+--
+-- Note: On Windows, following symlinks is not supported and symlinked directories will not be traversed.
+getRecursiveContentsWithSymlinks :: SymlinkBehavior -> FilePath -> IO (DList FilePath)
+getRecursiveContentsWithSymlinks symlinkBehavior dir =
+    flip catchIO (\_ -> return $ DL.singleton dir) $ do
+         isSymDir <- pathIsSymbolicLink dir
+         let followSymlinks = symlinkBehavior == FollowSymlinks
+         if isSymDir && not followSymlinks
+            then return $ DL.singleton dir
+            else do
+               raw <- getDirectoryContents dir
+               let entries = map (dir </>) (raw \\ [".",".."])
+               entryInfos <- mapM (\e -> do
+                  isDir <- isDirectory followSymlinks e
+                  return (e, isDir)) entries
+               let (dirs,files) = ([e | (e,True) <- entryInfos], [e | (e,False) <- entryInfos])
+               subs <- unsafeInterleaveIO . mapM (getRecursiveContentsWithSymlinks symlinkBehavior) $ dirs
+               return $ DL.cons dir (DL.fromList files `DL.append` DL.concat subs)
+
 
 inRange :: Ord a => (a,a) -> a -> Bool
 inRange (a,b) c = c >= a && c <= b
@@ -104,28 +142,6 @@ pathParts p = p : let d = dropDrive p
          then xs : f xs
          else      f xs
 
--- Significantly speedier than System.Directory.doesDirectoryExist.
-doesDirectoryExist :: FilePath -> IO Bool
-#if mingw32_HOST_OS
--- This one allocates more memory since it has to do a UTF-16 conversion, but
--- that can't really be helped: the below version is locale-dependent.
-doesDirectoryExist = flip withTString $ \s -> do
-   a <- c_GetFileAttributes s
-   return (a /= 0xffffffff && a.&.fILE_ATTRIBUTE_DIRECTORY /= 0)
-#else
-doesDirectoryExist s =
-   allocaBytes sizeof_stat $ \p ->
-      withCString
-         (if isDrive s
-             then addTrailingPathSeparator s
-             else dropTrailingPathSeparator s)
-         $ \c -> do
-            st <- lstat c p
-            if st == 0
-               then fmap s_isdir (st_mode p)
-               else return False
-#endif
-
 #if mingw32_HOST_OS
 #if defined(i386_HOST_ARCH)
 foreign import stdcall unsafe "windows.h GetFileAttributesW" c_GetFileAttributes :: LPCTSTR -> IO FileAttributeOrFlag
@@ -136,14 +152,19 @@ foreign import ccall unsafe "windows.h GetFileAttributesW" c_GetFileAttributes :
 #endif
 #endif
 
+-- | Recursively list all files and directories, not following symlinks (legacy behavior).
 getRecursiveContents :: FilePath -> IO (DList FilePath)
-getRecursiveContents dir =
+getRecursiveContents = getRecursiveContentsWithoutSymlinks
+
+
+getRecursiveContentsWithoutSymlinks :: FilePath -> IO (DList FilePath)
+getRecursiveContentsWithoutSymlinks dir =
    flip catchIO (\_ -> return $ DL.singleton dir) $ do
 
       raw <- getDirectoryContents dir
 
       let entries = map (dir </>) (raw \\ [".",".."])
-      (dirs,files) <- partitionM doesDirectoryExist entries
+      (dirs,files) <- partitionM doesDirectoryExistFast entries
 
       subs <- unsafeInterleaveIO . mapM getRecursiveContents $ dirs
 
@@ -181,5 +202,3 @@ nubOrd = go Set.empty
          then go set xs
          else x : go (Set.insert x set) xs
 
-catchIO :: IO a -> (E.IOException -> IO a) -> IO a
-catchIO = E.catch
